@@ -1753,12 +1753,15 @@ public sealed class SettingsViewModelTests
         _source.Report(new BluetoothDeviceInfo("device-xm6", "WF-1000XM6", "ac:80:0a:00:00:06", true));
         _source.Report(new BluetoothDeviceInfo("device-xm4", "WH-1000XM4", "ac:80:0a:00:00:04", true));
 
-        _flyout.Headsets.Move(1, 0);
-        _viewModel.SaveHeadsetOrder();
+        // The page hands over its dragged copy; the shared list follows it
+        var xm6 = _flyout.Headsets[0];
+        var xm4 = _flyout.Headsets[1];
+        _viewModel.SaveHeadsetOrder([xm4, xm6]);
+        CollectionAssert.AreEqual(new[] { xm4, xm6 }, _flyout.Headsets.ToList());
         CollectionAssert.AreEqual(new[] { "AC:80:0A:00:00:04", "AC:80:0A:00:00:06" }, _settings.HeadsetOrder.ToList());
 
-        _viewModel.Scenes.Move(2, 0);
-        _viewModel.SaveScenes();
+        _viewModel.SaveSceneOrder([_viewModel.Scenes[2], _viewModel.Scenes[0], _viewModel.Scenes[1]]);
+        CollectionAssert.AreEqual(new[] { "Aware", "Focus", "Office" }, _viewModel.Scenes.Select(scene => scene.Name).ToList());
         CollectionAssert.AreEqual(new[] { "Aware", "Focus", "Office" }, _settings.Scenes.Select(scene => scene.Name).ToList());
     }
 

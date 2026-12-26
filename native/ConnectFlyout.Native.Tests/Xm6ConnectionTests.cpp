@@ -530,3 +530,191 @@ TEST_F(Xm6Connection, ConnectFoldsOtherCustomSlotsIntoManual) {
 
     EXPECT_EQ(controller->state().equalizer.preset, 0xa0);
 }
+
+// Unknown V2 models: a WH-XB910N has no profile, answers the V2 handshake and only the
+// 0x16 noise control type (issue #11).
+namespace {
+
+void scriptXb910nConnect(FakeHeadset& headset) {
+    headset.reply({{0x01, 0x00, 0x03, 0x00, 0x30, 0x02, 0x00, 0x00}});             // 00 00 handshake
+    headset.reply();                                                                // 66 19, ACK only
+    headset.reply();                                                                // 66 17, ACK only
+    headset.reply({{0x67, 0x16, 0x01, 0x01, 0x00, 0x02, 0x00, 0x14}});             // 66 16 noise cancelling
+    headset.reply({{0x23, 0x00, 70, 0x00}});                                        // 22 00 battery 70
+    headset.reply({{0x67, 0x16, 0x01, 0x01, 0x01, 0x02, 0x01, 0x0a}});             // 66 16 ambient 10, voice on
+    headset.reply({{0x05, 0x02, 0x05, '2', '.', '0', '.', '1'}});                   // 04 02 firmware 2.0.1
+    headset.reply({{0x13, 0x02, 0x02}});                                            // 12 02 codec AAC
+}
+
+} // namespace
+
+TEST(UnknownModelConnection, ConnectsOnNoiseControlType16) {
+    auto transport = std::make_unique<FakeHeadset>();
+    auto* headset = transport.get();
+    HeadsetController controller(std::move(transport), "WH-XB910N");
+    scriptXb910nConnect(*headset);
+
+    controller.connect(kTestAddress);
+
+    EXPECT_TRUE(controller.generation() == sony::protocol::ProtocolGeneration::V2);
+    EXPECT_EQ(controller.state().battery.main.value_or(-1), 70);
+    EXPECT_TRUE(controller.state().noiseControl.mode == NoiseControlMode::Ambient);
+    EXPECT_EQ(controller.state().noiseControl.ambientLevel, 10);
+    EXPECT_TRUE(controller.state().noiseControl.focusOnVoice);
+    EXPECT_EQ(controller.state().firmware, "2.0.1");
+
+    // SET keeps the type and the NC mode byte the headset reported
+    headset->reply();
+    controller.setNoiseControl(NoiseControlState{.mode = NoiseControlMode::NoiseCancelling, .ambientLevel = 0, .focusOnVoice = false});
+    EXPECT_EQ(headset->requests().back(), (Payload{0x68, 0x16, 0x01, 0x01, 0x00, 0x02, 0x00, 0x01}));
+
+    // The notify a real WH-XB910N sent, with the effect byte cleared and another NC mode
+    headset->notify({0x69, 0x16, 0x00, 0x00, 0x00, 0x01, 0x00, 0x14});
+    EXPECT_TRUE(waitUntil([&] { return controller.state().noiseControl.mode == NoiseControlMode::Off; }));
+
+    // The next SET echoes the NC mode from that notify
+    headset->reply();
+    controller.setNoiseControl(NoiseControlState{.mode = NoiseControlMode::NoiseCancelling, .ambientLevel = 0, .focusOnVoice = false});
+    EXPECT_EQ(headset->requests().back(), (Payload{0x68, 0x16, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01}));
+}
+
+// A real WH-XB910N answered a battery poll after 1.8 s; the earbud queries that followed
+// wiped its level (issue #11). Over-ear headphones keep the last level instead.
+TEST(UnknownModelConnection, SlowBatteryPollKeepsTheLastLevel) {
+    auto transport = std::make_unique<FakeHeadset>();
+    auto* headset = transport.get();
+    HeadsetController controller(std::move(transport), "WH-XB910N");
+    scriptXb910nConnect(*headset);
+    controller.connect(kTestAddress);
+    const size_t before = headset->requests().size();
+
+    // 22 00 and its one retry get only an ACK
+    headset->reply();
+    headset->reply();
+    EXPECT_THROW(controller.refreshBattery(), SonyException);
+
+    EXPECT_EQ(controller.state().battery.main.value_or(-1), 70);
+    EXPECT_EQ(headset->requests().size(), before + 2);
+    EXPECT_EQ(headset->requests().back(), (Payload{0x22, 0x00}));
+}
+
+TEST(UnknownModelConnection, EveryAttemptStartsOverOnV2) {
+    auto transport = std::make_unique<FakeHeadset>();
+    auto* headset = transport.get();
+    HeadsetController controller(std::move(transport), "WH-XB910N");
+
+    // First attempt: V2 noise control is malformed, so it falls back to V1 and fails there
+    headset->reply({{0x01, 0x00, 0x03, 0x00, 0x30, 0x02, 0x00, 0x00}});            // 00 00 handshake
+    headset->reply({{0x67, 0x19, 0x01}});                                           // 66 19 malformed
+    headset->reply({{0x67, 0x17, 0x00}});                                           // 66 17 malformed
+    headset->reply({{0x67, 0x02, 0x11, 0x01, 0x02, 0x01, 0x00, 0x00}});            // 66 02 V1 poll
+    headset->reply({{0x11, 0x00, 50, 0x00}});                                       // 10 00 battery
+    headset->reply({{0x67, 0x02, 0x00}});                                           // 66 02 malformed
+    EXPECT_THROW(controller.connect(kTestAddress), SonyException);
+    const size_t firstAttempt = headset->requests().size();
+
+    // Second attempt on the same controller used to stay on V1 and never send the handshake
+    scriptXb910nConnect(*headset);
+    controller.connect(kTestAddress);
+
+    EXPECT_EQ(headset->requests().at(firstAttempt), (Payload{0x00, 0x00}));
+    EXPECT_TRUE(controller.generation() == sony::protocol::ProtocolGeneration::V2);
+}
+
+// The answer to 66 16 can land after 66 15 went out; the reply names its own type.
+TEST(UnknownModelConnection, LateNoiseControlAnswerStillCounts) {
+    auto transport = std::make_unique<FakeHeadset>();
+    auto* headset = transport.get();
+    HeadsetController controller(std::move(transport), "WH-XB910N");
+    headset->reply({{0x01, 0x00, 0x03, 0x00, 0x30, 0x02, 0x00, 0x00}});            // 00 00 handshake
+    headset->reply();                                                               // 66 19, ACK only
+    headset->reply();                                                               // 66 17, ACK only
+    headset->reply();                                                               // 66 16, ACK only so far
+    headset->reply({{0x67, 0x16, 0x01, 0x01, 0x00, 0x02, 0x00, 0x14}});            // 66 15 gets the late 0x16 answer
+    headset->reply({{0x23, 0x00, 70, 0x00}});                                       // 22 00 battery 70
+    headset->reply({{0x67, 0x16, 0x01, 0x01, 0x01, 0x02, 0x01, 0x0a}});            // 66 16 ambient 10, voice on
+    headset->reply({{0x05, 0x02, 0x05, '2', '.', '0', '.', '1'}});                  // 04 02 firmware
+    headset->reply({{0x13, 0x02, 0x02}});                                           // 12 02 codec AAC
+
+    controller.connect(kTestAddress);
+
+    EXPECT_TRUE(controller.generation() == sony::protocol::ProtocolGeneration::V2);
+    EXPECT_EQ(controller.state().noiseControl.ambientLevel, 10);
+}
+
+TEST(UnknownModelConnection, FollowsNoiseControlType15) {
+    auto transport = std::make_unique<FakeHeadset>();
+    auto* headset = transport.get();
+    HeadsetController controller(std::move(transport), "WH-CH720N");
+    headset->reply({{0x01, 0x00, 0x03, 0x00, 0x30, 0x02, 0x00, 0x00}});            // 00 00 handshake
+    headset->reply();                                                               // 66 19, ACK only
+    headset->reply();                                                               // 66 17, ACK only
+    headset->reply();                                                               // 66 16, ACK only
+    headset->reply({{0x67, 0x15, 0x01, 0x01, 0x00, 0x00, 0x0a}});                  // 66 15 noise cancelling
+    headset->reply({{0x23, 0x00, 70, 0x00}});                                       // 22 00 battery 70
+    headset->reply({{0x67, 0x15, 0x01, 0x01, 0x00, 0x00, 0x0a}});                  // 66 15 noise cancelling
+    headset->reply({{0x05, 0x02, 0x05, '2', '.', '0', '.', '1'}});                  // 04 02 firmware
+    headset->reply({{0x13, 0x02, 0x02}});                                           // 12 02 codec AAC
+    controller.connect(kTestAddress);
+
+    // The button on the headset
+    headset->notify({0x69, 0x15, 0x01, 0x01, 0x01, 0x01, 0x0c});
+
+    EXPECT_TRUE(waitUntil([&] { return controller.state().noiseControl.mode == NoiseControlMode::Ambient; }));
+    EXPECT_EQ(controller.state().noiseControl.ambientLevel, 12);
+    EXPECT_TRUE(controller.state().noiseControl.focusOnVoice);
+}
+
+// Earbuds without a profile may only answer the left/right query.
+TEST(UnknownModelConnection, EarbudsWithoutAProfileKeepTheirBattery) {
+    auto transport = std::make_unique<FakeHeadset>();
+    auto* headset = transport.get();
+    HeadsetController controller(std::move(transport), "WF-C700N");
+    headset->reply({{0x01, 0x00, 0x03, 0x00, 0x30, 0x02, 0x00, 0x00}});            // 00 00 handshake
+    headset->reply();                                                               // 66 19, ACK only
+    headset->reply({{0x67, 0x17, 0x01, 0x01, 0x00, 0x00, 0x00}});                  // 66 17 noise cancelling
+    headset->reply();                                                               // 22 00, ACK only
+    headset->reply({{0x23, 0x09, 80, 0x00, 75, 0x00}});                             // 22 09 left 80, right 75
+    headset->reply({{0x23, 0x0a, 60, 0x00}});                                       // 22 0a case 60
+    headset->reply({{0x67, 0x17, 0x01, 0x01, 0x00, 0x00, 0x00}});                  // 66 17 noise cancelling
+    headset->reply({{0x05, 0x02, 0x05, '2', '.', '0', '.', '1'}});                  // 04 02 firmware
+    headset->reply({{0x13, 0x02, 0x02}});                                           // 12 02 codec AAC
+
+    controller.connect(kTestAddress);
+
+    EXPECT_EQ(controller.state().battery.left.value_or(-1), 80);
+    EXPECT_EQ(controller.state().battery.right.value_or(-1), 75);
+    EXPECT_EQ(controller.state().battery.caseBattery.value_or(-1), 60);
+}
+
+// The first connect searched for the generation; a reconnect goes straight to it, and a
+// battery read that fails there keeps the last level.
+TEST(UnknownModelConnection, ReconnectKeepsTheGenerationAndTheBattery) {
+    auto transport = std::make_unique<FakeHeadset>();
+    auto* headset = transport.get();
+    HeadsetController controller(std::move(transport), "WH-CH700N");
+    headset->reply();                                                               // 00 00 handshake, ACK only
+    headset->reply({{0x67, 0x19, 0x01}});                                           // 66 19 malformed
+    headset->reply({{0x67, 0x17, 0x00}});                                           // 66 17 malformed
+    headset->reply({{0x67, 0x02, 0x11, 0x01, 0x02, 0x01, 0x00, 0x00}});            // 66 02 V1 poll
+    headset->reply({{0x11, 0x00, 50, 0x00}});                                       // 10 00 battery 50
+    headset->reply({{0x67, 0x02, 0x11, 0x01, 0x02, 0x01, 0x00, 0x00}});            // 66 02 noise cancelling
+    headset->reply({{0x05, 0x02, 0x05, '2', '.', '0', '.', '1'}});                  // 04 02 firmware
+    headset->reply({{0x19, 0x00, 0x02}});                                           // 18 00 codec AAC
+    controller.connect(kTestAddress);
+    ASSERT_TRUE(controller.generation() == sony::protocol::ProtocolGeneration::V1);
+    controller.disconnect();
+    const size_t firstConnect = headset->requests().size();
+
+    headset->reply({{0x67, 0x02, 0x11, 0x01, 0x02, 0x01, 0x00, 0x00}});            // 66 02 V1 poll
+    headset->reply();                                                               // 10 00, ACK only
+    headset->reply();                                                               // 10 01, ACK only
+    headset->reply();                                                               // 10 02, ACK only
+    headset->reply({{0x67, 0x02, 0x11, 0x01, 0x02, 0x01, 0x00, 0x00}});            // 66 02 noise cancelling
+    headset->reply({{0x05, 0x02, 0x05, '2', '.', '0', '.', '1'}});                  // 04 02 firmware
+    headset->reply({{0x19, 0x00, 0x02}});                                           // 18 00 codec AAC
+    controller.connect(kTestAddress);
+
+    EXPECT_EQ(headset->requests().at(firstConnect), (Payload{0x66, 0x02}));
+    EXPECT_EQ(controller.state().battery.main.value_or(-1), 50);
+}

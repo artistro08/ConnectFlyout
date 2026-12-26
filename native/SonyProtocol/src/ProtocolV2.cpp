@@ -29,7 +29,7 @@ int apoIndexFromCode(uint8_t c0, uint8_t c1) {
 ProtocolV2::ProtocolV2(SonyProtocolSession& session, bool earbuds, bool ultEqualizer)
     : _session(session), _earbuds(earbuds), _ultEqualizer(ultEqualizer) {}
 
-void ProtocolV2::initDevice() {
+bool ProtocolV2::initDevice() {
     // V2 handshake init: 0x00 0x00 -> RET 0x01
     try {
         _session.sendAndAwaitResponse(
@@ -38,7 +38,10 @@ void ProtocolV2::initDevice() {
             -1,
             std::chrono::milliseconds(1000)
         );
-    } catch (const SonyException&) {}
+        return true;
+    } catch (const SonyException&) {
+        return false;
+    }
 }
 
 BatteryState ProtocolV2::getBattery() {
@@ -47,8 +50,11 @@ BatteryState ProtocolV2::getBattery() {
 
     // Earbuds answer the single-battery query too (a WF-1000XM6 reports one level there),
     // which would hide left, right and case, so they skip it.
+    // 1. Single battery (over-ear / main): GET 22 00 -> RET 23 00 <level> <charging>. Models
+    //    without a profile may be earbuds, so no answer falls through to the earbud queries,
+    //    unless this headset answered here before: then it's only slow (a WH-XB910N took
+    //    1.8 s, issue #11).
     if (!_earbuds) {
-        // 1. Single battery (over-ear / main): GET 22 00 -> RET 23 00 <level> <charging>
         try {
             auto resp = _session.sendAndAwaitResponse(
                 SonyFrame{ .type = DataType::DataMdr, .payload = {0x22, 0x00} },
@@ -56,12 +62,18 @@ BatteryState ProtocolV2::getBattery() {
                 0x00,
                 std::chrono::milliseconds(1000)
             );
-            if (resp.payload.size() >= 4) {
-                state.main = static_cast<int>(resp.payload[2]);
-                state.charging = (resp.payload[3] == 1);
-                return state;
+            if (resp.payload.size() < 4) {
+                throw SonyException(SonyErrorCode::InvalidResponse, "Malformed battery response");
             }
-        } catch (const SonyException&) {}
+            _singleBattery = true;
+            state.main = static_cast<int>(resp.payload[2]);
+            state.charging = (resp.payload[3] == 1);
+            return state;
+        } catch (const SonyException&) {
+            if (_singleBattery) {
+                throw;
+            }
+        }
     }
 
     // 2. Dual L/R battery for TWS earbuds: GET 22 09 -> RET 23 09 <Llvl> <Lchg> <Rlvl> <Rchg>
@@ -93,12 +105,27 @@ BatteryState ProtocolV2::getBattery() {
         }
     } catch (const SonyException&) {}
 
+    // An empty reading would wipe the last level on screen
+    if (!state.main && !state.caseBattery) {
+        throw SonyException(SonyErrorCode::InvalidResponse, "Headset didn't answer any battery query");
+    }
     return state;
+}
+
+bool ProtocolV2::readSeamless(const SonyFrame& reply, NoiseControlState& state) {
+    if (!parseNcAsmSeamless(reply.payload, state)) {
+        return false;
+    }
+    _ncAsmType = kNcAsmSeamless;
+    if (state.mode == NoiseControlMode::Ambient && state.ambientLevel > 0) {
+        _lastAmbientLevel = state.ambientLevel;
+    }
+    return true;
 }
 
 NoiseControlState ProtocolV2::getNoiseControl() {
     // Newer earbuds (WF-1000XM6) answer type 0x19 and zero-fill 0x17, so 0x19 goes first.
-    if (_ncAsmType != 0x17) {
+    if (_ncAsmType == 0 || _ncAsmType == kNcAsmSeamless) {
         try {
             auto seamless = _session.sendAndAwaitResponse(
                 SonyFrame{ .type = DataType::DataMdr, .payload = {0x66, kNcAsmSeamless} },
@@ -107,11 +134,7 @@ NoiseControlState ProtocolV2::getNoiseControl() {
                 std::chrono::milliseconds(1000)
             );
             NoiseControlState state;
-            if (parseNcAsmSeamless(seamless.payload, state)) {
-                _ncAsmType = kNcAsmSeamless;
-                if (state.mode == NoiseControlMode::Ambient && state.ambientLevel > 0) {
-                    _lastAmbientLevel = state.ambientLevel;
-                }
+            if (readSeamless(seamless, state)) {
                 return state;
             }
         } catch (const SonyException&) {
@@ -124,18 +147,50 @@ NoiseControlState ProtocolV2::getNoiseControl() {
         }
     }
 
-    // GET: 66 17 -> RET: 67 17 01 <effect> <settingType 0=NC/1=Ambient> <voice> <level>
-    auto resp = _session.sendAndAwaitResponse(
-        SonyFrame{ .type = DataType::DataMdr, .payload = {0x66, 0x17} },
-        0x67,
-        -1,
-        std::chrono::milliseconds(1000)
-    );
+    // Older types. A headset only answers its own type (a WH-XB910N ACKs 0x19 and 0x17
+    // and stays silent), so walk them until one answers and remember it.
+    // ponytail: up to a second per silent type on the first read; read the support list
+    // (06 00) instead if more types pile up.
+    constexpr uint8_t kOlderTypes[] = {0x17, kNcAsmDualSingle, 0x15};
+    SonyFrame resp;
+    for (const uint8_t candidate : kOlderTypes) {
+        if (_ncAsmType != 0 && _ncAsmType != candidate) {
+            continue;
+        }
+        try {
+            // GET: 66 <type> -> RET: 67 <type> ...
+            resp = _session.sendAndAwaitResponse(
+                SonyFrame{ .type = DataType::DataMdr, .payload = {0x66, candidate} },
+                0x67,
+                -1,
+                std::chrono::milliseconds(1000)
+            );
+            break;
+        } catch (const SonyException& ex) {
+            const bool lastCandidate = _ncAsmType != 0 || candidate == 0x15;
+            if (lastCandidate || ex.code() != SonyErrorCode::Timeout) {
+                throw;
+            }
+        }
+    }
 
-    if (resp.payload.size() < 7 || resp.payload[1] != 0x17 || resp.payload[2] != 1)
-        throw SonyException(SonyErrorCode::InvalidResponse, "Malformed noise-control response");
-    _ncAsmType = 0x17;
+    // The reply names its own type: a slow headset's answer to an earlier query can land here
+    const uint8_t type = resp.payload.size() >= 2 ? resp.payload[1] : 0;
     NoiseControlState state;
+    if (type == kNcAsmSeamless && readSeamless(resp, state)) {
+        return state;
+    }
+
+    // Type 0x16 carries one more byte than 0x17 and 0x15
+    if (type == kNcAsmDualSingle && parseNcAsmDualSingle(resp.payload, state)) {
+        _ncAsmType = type;
+        return state;
+    }
+
+    // RET: 67 <17|15> 01 <effect> <settingType 0=NC/1=Ambient> <voice> <level>
+    if (resp.payload.size() < 7 || (type != 0x17 && type != 0x15) || resp.payload[2] != 1)
+        throw SonyException(SonyErrorCode::InvalidResponse, "Malformed noise-control response");
+    _ncAsmType = type;
     if (resp.payload.size() >= 7) {
         bool on = resp.payload[3] != 0;
         bool ambient = resp.payload[4] != 0;
@@ -181,15 +236,21 @@ void ProtocolV2::setNoiseControl(const NoiseControlState& state) {
     uint8_t voice = state.focusOnVoice ? 1 : 0;
     uint8_t level = static_cast<uint8_t>(state.ambientLevel > 0 ? state.ambientLevel : 1);
 
+    // The 0x15 layout matches Gadgetbridge's (SonyProtocolImplV2).
+    // ponytail: the 0x16 SET layout mirrors its reply and has no capture behind it; check it
+    // against one if a headset ignores the change.
     std::vector<uint8_t> payload = {
         0x68,
-        0x17,
+        static_cast<uint8_t>(_ncAsmType == 0 ? 0x17 : _ncAsmType),
         0x01,
         effect,
-        settingType,
-        voice,
-        level
+        settingType
     };
+    if (_ncAsmType == kNcAsmDualSingle) {
+        payload.push_back(state.ncMode);
+    }
+    payload.push_back(voice);
+    payload.push_back(level);
 
     _session.send(SonyFrame{ .type = DataType::DataMdr, .payload = std::move(payload) });
 }

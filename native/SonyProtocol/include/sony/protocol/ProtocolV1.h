@@ -20,7 +20,7 @@ public:
         return ProtocolGeneration::V1;
     }
 
-    void initDevice() override;
+    bool initDevice() override;
 
     BatteryState getBattery() override;
 

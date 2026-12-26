@@ -46,7 +46,7 @@ public:
     [[nodiscard]] DeviceState state() const;
 
     void refreshBattery();
-    void setNoiseControl(const NoiseControlState& value);
+    void setNoiseControl(const NoiseControlState& requested);
     void setEqualizerPreset(int preset);
     void setEqualizerCustom(int clearBass, const std::array<int, 5>& bands);
     void setConnectionQuality(bool prioritizeStableConnection);
@@ -85,6 +85,8 @@ private:
 
     void throwIfDisconnectedSince(uint64_t generation) const;
     void initializeProtocolForConnection(uint64_t disconnectGeneration);
+    // Generation a connect attempt starts on, before any fallback.
+    [[nodiscard]] ProtocolGeneration startingGeneration() const noexcept;
     void createProtocol(ProtocolGeneration generation);
     void detectGeneration();
     void readInitialState();
@@ -104,6 +106,8 @@ private:
     DeviceEventDispatcher _dispatcher;
 
     std::mutex _connectMutex;
+    // The last connect worked, so _generation is the one this headset answers. Guarded by _connectMutex.
+    bool _generationSettled{false};
     std::atomic<uint64_t> _disconnectGeneration{0};
 
     mutable std::mutex _stateMutex;

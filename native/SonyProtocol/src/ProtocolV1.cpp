@@ -74,7 +74,7 @@ ProtocolV1::ProtocolV1(SonyProtocolSession& session)
 ProtocolV1::ProtocolV1(SonyProtocolSession& session, bool whXb900nLayout)
     : _session(session), _whXb900nLayout(whXb900nLayout) {}
 
-void ProtocolV1::initDevice() {
+bool ProtocolV1::initDevice() {
     // V1 does not require an init handshake like V2; best-effort poll of
     // ambient state. The first reply after connecting is the slow one on a
     // WH-1000XM4 (well past 500 ms), and giving up early leaves its late ACK
@@ -87,7 +87,10 @@ void ProtocolV1::initDevice() {
             kNcAsmInquired,
             std::chrono::milliseconds(1500)
         );
-    } catch (const SonyException&) {}
+        return true;
+    } catch (const SonyException&) {
+        return false;
+    }
 }
 
 BatteryState ProtocolV1::getBattery() {
