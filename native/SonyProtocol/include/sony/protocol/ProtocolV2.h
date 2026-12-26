@@ -18,7 +18,7 @@ public:
         return ProtocolGeneration::V2;
     }
 
-    void initDevice() override;
+    bool initDevice() override;
 
     // V2 uses opcode 0x22 for battery inquiries
     BatteryState getBattery() override;
@@ -54,13 +54,18 @@ public:
 
 private:
     [[nodiscard]] uint8_t eqInquiredType() const noexcept;
+    // Reads a type 0x19 reply and remembers the type; false when it isn't one.
+    bool readSeamless(const SonyFrame& reply, NoiseControlState& state);
 
     SonyProtocolSession& _session;
     std::mutex _mutex;
     bool _earbuds{false};
     bool _ultEqualizer{false};
-    // Noise control type the headset answered: 0x19 (WF-1000XM6) or 0x17 (upstream). 0 = not read yet.
+    // Noise control type the headset answered: 0x19 (WF-1000XM6), 0x17 (upstream),
+    // 0x16 (WH-XB910N) or 0x15. 0 = not read yet.
     uint8_t _ncAsmType{0};
+    // The headset answered the single-battery query before, so it has no left/right/case.
+    bool _singleBattery{false};
     int _lastAmbientLevel{10};
     // Paired-device list type the headset supports (00 or 02), once its T2 support list
     // has been read; nothing = not read yet, 0xff = no source switching.

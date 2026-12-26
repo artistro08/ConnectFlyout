@@ -252,9 +252,39 @@ public sealed class SettingsViewModel : ObservableObject
     public bool NoHeadset => Headsets.Count == 0;
 
     /// <summary>
-    /// Saves the headsets' current order (the Reorder headphones page dragged them).
+    /// Puts the headsets in the order the Reorder headphones page dragged them into, and saves it.
     /// </summary>
-    public void SaveHeadsetOrder() => _settings.HeadsetOrder = [.. Headsets.Select(headset => headset.Id)];
+    /// <remarks>
+    /// The page drags its own copy: a drag removes and re-inserts the row, and that remove
+    /// reaching every list bound to <see cref="Headsets"/> (the flyout's picker too) crashed the
+    /// app on a real PC. Plain moves here are safe. Headsets that came or went since the page
+    /// opened are skipped or keep their place after the dragged ones.
+    /// </remarks>
+    public void SaveHeadsetOrder(IReadOnlyList<HeadsetViewModel> order)
+    {
+        ArgumentNullException.ThrowIfNull(order);
+        ApplyOrder(Headsets, order);
+        _settings.HeadsetOrder = [.. Headsets.Select(headset => headset.Id)];
+    }
+
+    private static void ApplyOrder<T>(ObservableCollection<T> items, IReadOnlyList<T> order)
+    {
+        // Move Each Dragged Item Into Place
+        var target = 0;
+        foreach (var item in order)
+        {
+            var index = items.IndexOf(item);
+            if (index < 0)
+            {
+                continue;
+            }
+            if (index != target)
+            {
+                items.Move(index, target);
+            }
+            target++;
+        }
+    }
 
     // =========================================================================
     // SCENES
@@ -266,6 +296,17 @@ public sealed class SettingsViewModel : ObservableObject
     public ObservableCollection<SceneEditorViewModel> Scenes { get; }
 
     public IRelayCommand ResetScenesCommand { get; }
+
+    /// <summary>
+    /// Puts the scenes in the order the Reorder scenes page dragged them into, and saves it. The
+    /// page drags its own copy for the reason in <see cref="SaveHeadsetOrder"/>.
+    /// </summary>
+    public void SaveSceneOrder(IReadOnlyList<SceneEditorViewModel> order)
+    {
+        ArgumentNullException.ThrowIfNull(order);
+        ApplyOrder(Scenes, order);
+        SaveScenes();
+    }
 
     /// <summary>
     /// The draft on the New scene page; null between visits. Nothing is saved until

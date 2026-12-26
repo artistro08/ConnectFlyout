@@ -25,6 +25,10 @@ DeviceCapabilities unknownModelCapabilities() noexcept {
     capabilities.focusOnVoice = true;
     capabilities.powerOff = true;
     capabilities.autoPowerOffWhenRemoved = true;
+
+    // Read-only and optional: a model that doesn't answer just shows a dash
+    capabilities.firmwareInfo = true;
+    capabilities.codecInfo = true;
     return capabilities;
 }
 
@@ -33,17 +37,10 @@ DeviceCapabilities unknownModelCapabilities() noexcept {
 HeadsetController::HeadsetController(std::unique_ptr<transport::ITransport> transport, std::string_view deviceName)
     : _profile(DeviceProfileRegistry::getProfileForDevice(deviceName)),
       _session(std::make_unique<SonyProtocolSession>(std::move(transport))) {
-    // Unknown models start on V2 and fall back to V1 during connect. WH-XB900N
-    // also starts on V2 because firmware 4.5.2 expects the common init handshake
-    // before its legacy V1 command set is used.
     if (_profile.model == SonyModel::Unknown) {
         _profile.capabilities = unknownModelCapabilities();
-        createProtocol(ProtocolGeneration::V2);
-    } else if (_profile.model == SonyModel::WHXB900N) {
-        createProtocol(ProtocolGeneration::V2);
-    } else {
-        createProtocol(_profile.protocol == SonyProtocolVersion::V2 ? ProtocolGeneration::V2 : ProtocolGeneration::V1);
     }
+    createProtocol(startingGeneration());
 
     _session->onNotification([this](const SonyFrame& frame) { handleNotification(frame); });
     _session->onDisconnected([this] {
@@ -82,7 +79,9 @@ void HeadsetController::connect(const transport::DeviceAddress& address) {
         if (!_session->isConnected()) {
             throw SonyException(SonyErrorCode::Disconnected, "Link dropped while connecting");
         }
+        _generationSettled = true;
     } catch (...) {
+        _generationSettled = false;
         _session->disconnect();
         throw;
     }
@@ -123,7 +122,13 @@ void HeadsetController::refreshBattery() {
     updateState([&](DeviceState& state) { state.battery = battery; });
 }
 
-void HeadsetController::setNoiseControl(const NoiseControlState& value) {
+void HeadsetController::setNoiseControl(const NoiseControlState& requested) {
+    // The app doesn't know the NC mode byte, so carry over the one the headset last reported
+    NoiseControlState value = requested;
+    {
+        std::lock_guard lock(_stateMutex);
+        value.ncMode = _state.noiseControl.ncMode;
+    }
     command([&] { _protocol->setNoiseControl(value); });
     updateState([&](DeviceState& state) {
         state.noiseControl = value;
@@ -317,10 +322,42 @@ void HeadsetController::initializeProtocolForConnection(uint64_t disconnectGener
         return;
     }
 
-    _protocol->initDevice();
-    if (_profile.model == SonyModel::Unknown) {
-        detectGeneration();
+    // A failed attempt leaves its fallback generation behind, so start over. One that connected
+    // keeps the generation the headset answered, so a reconnect doesn't search again.
+    if (!_generationSettled && _generation.load() != startingGeneration()) {
+        createProtocol(startingGeneration());
     }
+
+    const bool answered = _protocol->initDevice();
+    if (_generation.load() == ProtocolGeneration::V2) {
+        if (_profile.model == SonyModel::Unknown) {
+            detectGeneration();
+        }
+        return;
+    }
+
+    // Poll twice before giving up on V1: the first reply after connecting can be slow
+    if (answered || _profile.model == SonyModel::Unknown || _protocol->initDevice()) {
+        return;
+    }
+
+    // A V1 model that ACKs V1 commands but never answers them: seen on a WH-1000XM4
+    // that only offers the V2 Bluetooth service. Give it the V2 handshake and commands.
+    throwIfDisconnectedSince(disconnectGeneration);
+    Logger::info(kCategory, "No answer to V1 commands, trying V2");
+    createProtocol(ProtocolGeneration::V2);
+    _protocol->initDevice();
+    detectGeneration();
+}
+
+ProtocolGeneration HeadsetController::startingGeneration() const noexcept {
+    // Unknown models start on V2 and fall back to V1 during connect. WH-XB900N
+    // also starts on V2 because firmware 4.5.2 expects the common init handshake
+    // before its legacy V1 command set is used.
+    if (_profile.model == SonyModel::Unknown || _profile.model == SonyModel::WHXB900N) {
+        return ProtocolGeneration::V2;
+    }
+    return _profile.protocol == SonyProtocolVersion::V2 ? ProtocolGeneration::V2 : ProtocolGeneration::V1;
 }
 
 void HeadsetController::createProtocol(ProtocolGeneration generation) {
@@ -335,11 +372,13 @@ void HeadsetController::createProtocol(ProtocolGeneration generation) {
 
 void HeadsetController::detectGeneration() {
     // Noise control GET is harmless on both generations. Never probe with the
-    // V2 battery opcode: 0x22 powers a V1 headset off.
+    // V2 battery opcode: 0x22 powers a V1 headset off. No retry: this already asks for
+    // every type, a second each, and takes a late answer to any of them.
     try {
-        (void)withRetry([&] { return _protocol->getNoiseControl(); });
+        (void)_protocol->getNoiseControl();
+        Logger::info(kCategory, "Headset answered V2 commands");
     } catch (const SonyException&) {
-        Logger::info(kCategory, "Unknown model didn't answer V2 commands, trying V1");
+        Logger::info(kCategory, "Headset didn't answer V2 commands, trying V1");
         createProtocol(ProtocolGeneration::V1);
         _protocol->initDevice();
     }
@@ -349,7 +388,7 @@ void HeadsetController::readInitialState() {
     const DeviceCapabilities& capabilities = _profile.capabilities;
     DeviceState initial;
 
-    initial.battery = withRetry([&] { return _protocol->getBattery(); });
+    readOptional("battery", true, [&] { initial.battery = _protocol->getBattery(); });
     initial.noiseControl = withRetry([&] { return _protocol->getNoiseControl(); });
 
     readOptional("equalizer", capabilities.equalizer, [&] { initial.equalizer = _protocol->getEqualizer(); });
@@ -387,6 +426,10 @@ void HeadsetController::readInitialState() {
 
     {
         std::lock_guard lock(_stateMutex);
+        // No reading: keep the last level, or one that came in late as a notification
+        if (!initial.battery.main && !initial.battery.caseBattery) {
+            initial.battery = _state.battery;
+        }
         _state = initial;
     }
     publish(initial);
@@ -423,6 +466,9 @@ bool HeadsetController::applyV2Notification(const std::vector<uint8_t>& payload)
     // Layouts upstream's dispatcher doesn't know (WF-1000XM6) first, then upstream's.
     if (payload.size() >= 2 && (payload[0] == 0x67 || payload[0] == 0x69) && payload[1] == kNcAsmSeamless) {
         return parseNcAsmSeamless(payload, _state.noiseControl);
+    }
+    if (payload.size() >= 2 && (payload[0] == 0x67 || payload[0] == 0x69) && payload[1] == kNcAsmDualSingle) {
+        return parseNcAsmDualSingle(payload, _state.noiseControl);
     }
     if (!payload.empty() && (payload[0] == 0x57 || payload[0] == 0x59)) {
         return parseEqualizer(payload, _state.equalizer);

@@ -40,6 +40,32 @@ inline bool parseNcAsmSeamless(std::span<const uint8_t> payload, NoiseControlSta
     return true;
 }
 
+// Noise control type 0x16 (WH-XB910N). Layout from the one frame a real WH-XB910N sent
+// (notify 69 16 00 01 00 02 00 14, noise cancelling on); type name from
+// mos9527/SonyHeadphonesClient (MODE_NC_ASM_DUAL_SINGLE_NC_MODE_SWITCH_AND_ASM_SEAMLESS):
+//   <op> 16 <status> <effect: 00 off, 01 on> <mode: 00 NC, 01 ambient> <NC mode>
+//        <voice: 01 focus on voice> <ambient level 0-20>
+// Returns false when the payload isn't that layout.
+inline constexpr uint8_t kNcAsmDualSingle = 0x16;
+
+inline bool parseNcAsmDualSingle(std::span<const uint8_t> payload, NoiseControlState& state) noexcept {
+    if (payload.size() < 8 || payload[1] != kNcAsmDualSingle) {
+        return false;
+    }
+
+    if (payload[3] == 0) {
+        state.mode = NoiseControlMode::Off;
+    } else if (payload[4] == 1) {
+        state.mode = NoiseControlMode::Ambient;
+    } else {
+        state.mode = NoiseControlMode::NoiseCancelling;
+    }
+    state.ambientLevel = state.mode == NoiseControlMode::Ambient ? static_cast<int>(payload[7]) : 0;
+    state.focusOnVoice = payload[6] == 1;
+    state.ncMode = payload[5];
+    return true;
+}
+
 // Equalizer inquired types. Most V2 devices use PresetEq (0x00); the ULT series only answers
 // PresetEqAndUltMode (0x03), which inserts an ULT-mode byte between the preset and the bands
 // (mos9527/SonyHeadphonesClient, EqEbbInquiredType). Confirmed from a ULT WEAR HCI capture.

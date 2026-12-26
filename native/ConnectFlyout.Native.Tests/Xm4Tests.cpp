@@ -9,6 +9,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <memory>
 
 using sony::protocol::DeviceProfileRegistry;
@@ -159,4 +160,45 @@ TEST(Xm4Notifications, IgnoresV2Layouts) {
     const Payload payload{0x69, 0x17, 0x01, 0x01, 0x00, 0x00, 0x00};
 
     EXPECT_FALSE(applyV1Notification(payload, state));
+}
+
+// A WH-1000XM4 that only offers the V2 Bluetooth service ACKs V1 commands and never
+// answers them (issue #11). The connect falls over to the V2 handshake and commands.
+TEST_F(Xm4Connection, FallsBackToV2WhenV1CommandsGoUnanswered) {
+    headset->reply();                                                               // 66 02 V1 poll, ACK only
+    headset->reply();                                                               // 66 02 again, ACK only
+    headset->reply({{0x01, 0x00, 0x03, 0x00, 0x30, 0x02, 0x00, 0x00}});            // 00 00 handshake
+    headset->reply();                                                               // 66 19, ACK only
+    headset->reply({{0x67, 0x17, 0x01, 0x01, 0x00, 0x00, 0x00}});                  // 66 17 noise cancelling
+    headset->reply({{0x23, 0x00, 60, 0x00}});                                       // 22 00 battery 60
+    headset->reply({{0x67, 0x17, 0x01, 0x01, 0x01, 0x01, 0x0f}});                  // 66 17 ambient 15, voice on
+    headset->reply({{0x57, 0x00, 0x10, 0x06, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a}}); // 56 00 equalizer
+    headset->reply({{0x05, 0x02, 0x05, '2', '.', '5', '.', '0'}});                  // 04 02 firmware
+    headset->reply({{0x13, 0x02, 0x10}});                                           // 12 02 LDAC
+    headset->replyTable2({{0x07, 0x00, 0x01, 0x30, 0x00}});                         // T2 06 00 support: devices only
+
+    controller->connect(kTestAddress);
+
+    const auto requests = headset->requests();
+    ASSERT_GE(requests.size(), 3u);
+    EXPECT_EQ(requests[0], (Payload{0x66, 0x02}));
+    EXPECT_EQ(requests[1], (Payload{0x66, 0x02}));
+    EXPECT_EQ(requests[2], (Payload{0x00, 0x00}));
+    EXPECT_TRUE(controller->generation() == sony::protocol::ProtocolGeneration::V2);
+    const DeviceState state = controller->state();
+    EXPECT_EQ(state.battery.main.value_or(-1), 60);
+    EXPECT_TRUE(state.noiseControl.mode == NoiseControlMode::Ambient);
+    EXPECT_EQ(state.noiseControl.ambientLevel, 15);
+}
+
+// One slow first reply is no reason to try V2: the second poll settles it.
+TEST_F(Xm4Connection, MissedFirstPollStaysOnV1) {
+    headset->reply(); // 66 02 V1 poll, ACK only
+    scriptXm4Connect(*headset);
+
+    controller->connect(kTestAddress);
+
+    EXPECT_TRUE(controller->generation() == sony::protocol::ProtocolGeneration::V1);
+    const auto requests = headset->requests();
+    EXPECT_EQ(std::ranges::count(requests, Payload{0x00, 0x00}), 0);
 }

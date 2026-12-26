@@ -242,6 +242,9 @@ void SonyProtocolSession::_handleDecodedFrame(const SonyFrame& frame) {
 
     // Both command tables: the main one and the second (DataMdrNo2, multipoint and power)
     if (frame.type == DataType::DataMdr || frame.type == DataType::DataMdrNo2) {
+        // Without this an ACK-only headset and one that answers look the same in a log
+        Logger::debug(LogCategory::Session, "RX  " + Logger::formatHex(frame.payload));
+
         std::string desc = Logger::describePayload(frame.payload);
         if (!desc.empty()) {
             Logger::debug(LogCategory::Protocol, desc);

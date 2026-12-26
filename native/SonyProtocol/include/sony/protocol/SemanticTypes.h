@@ -25,6 +25,9 @@ struct NoiseControlState {
     NoiseControlMode mode{NoiseControlMode::Off};
     int ambientLevel{0};
     bool focusOnVoice{false};
+    // Type 0x16 devices only (WH-XB910N): the noise cancelling mode byte the headset last
+    // reported. What it selects is unverified, so writes echo it back.
+    uint8_t ncMode{0x02};
 };
 
 // A device (PC, phone) connected to the headset over Bluetooth, for multipoint switching.

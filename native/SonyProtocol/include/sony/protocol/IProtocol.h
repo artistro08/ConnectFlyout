@@ -19,7 +19,8 @@ public:
 
     [[nodiscard]] virtual ProtocolGeneration generation() const noexcept = 0;
 
-    virtual void initDevice() = 0;
+    // Returns whether the headset answered; never throws on silence.
+    virtual bool initDevice() = 0;
 
     virtual BatteryState getBattery() = 0;
 
