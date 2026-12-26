@@ -1,0 +1,70 @@
+# Store: sends every GitHub release to the Microsoft Store.
+#
+# Submits the two .msix files attached to the release, the same ones scripts\Build-Release.ps1
+# built, with the Microsoft Store CLI (https://github.com/microsoft/msstore-cli). Nothing is
+# rebuilt. The listing, pricing, and the rest carry over from the last submission in Partner
+# Center; only the packages change. Pre-releases (the test builds) are never sent.
+#
+# Needs these repository secrets, from a Microsoft Entra app added in Partner Center
+# (Account settings > User management > Microsoft Entra applications):
+# AZURE_AD_TENANT_ID, AZURE_AD_APPLICATION_CLIENT_ID, AZURE_AD_APPLICATION_SECRET, SELLER_ID.
+
+name: Store
+
+on:
+  # "released" leaves out pre-releases; "published" would include them
+  release:
+    types: [released]
+
+permissions:
+  contents: read
+
+jobs:
+  store:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      # Packages From The Release
+      - name: Download the release's packages
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download $env:TAG --repo $env:GITHUB_REPOSITORY --pattern '*.msix' --dir packages
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Both architectures go in one .msixupload (a zip): the CLI takes a single file, and sending
+      # them one at a time would replace the first with the second
+      - name: Check and combine the packages
+        shell: pwsh
+        run: |
+          $version = "$($env:TAG.TrimStart('v')).0"
+          foreach ($platform in 'x64', 'arm64') {
+              $package = "packages\ConnectFlyout_${version}_$platform.msix"
+              if (-not (Test-Path $package)) { throw "Release $env:TAG has no ConnectFlyout_${version}_$platform.msix." }
+              & "$env:SystemRoot\System32\tar.exe" -xf $package -C $env:RUNNER_TEMP AppxManifest.xml
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $identity = ([xml](Get-Content "$env:RUNNER_TEMP\AppxManifest.xml" -Raw)).Package.Identity
+              if ($identity.Version -ne $version -or $identity.ProcessorArchitecture -ne $platform) {
+                  throw "$package is $($identity.Version) $($identity.ProcessorArchitecture) inside."
+              }
+          }
+          Compress-Archive "packages\ConnectFlyout_${version}_*.msix" upload.zip
+          Rename-Item upload.zip ConnectFlyout.msixupload
+
+      # Submit: --replacePackages drops the last version's packages, so only these two are left
+      - uses: microsoft/setup-msstore-cli@v1
+      - name: Submit to the Microsoft Store
+        shell: pwsh
+        env:
+          TENANT_ID: ${{ secrets.AZURE_AD_TENANT_ID }}
+          CLIENT_ID: ${{ secrets.AZURE_AD_APPLICATION_CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.AZURE_AD_APPLICATION_SECRET }}
+          SELLER_ID: ${{ secrets.SELLER_ID }}
+        run: |
+          if (-not $env:CLIENT_SECRET) { throw 'Store secrets are not set; see the top of .github/workflows/store.yml.' }
+          msstore reconfigure --tenantId $env:TENANT_ID --sellerId $env:SELLER_ID --clientId $env:CLIENT_ID --clientSecret $env:CLIENT_SECRET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          msstore publish ConnectFlyout.msixupload -id 9NK3C5R2HK5Z --replacePackages
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

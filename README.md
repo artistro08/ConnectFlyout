@@ -120,6 +120,10 @@ $env:SONY_TEST_XM6_ADDRESS = "AC:80:0A:12:34:56"
     .\scripts\Build-Release.ps1 -Version 1.1.0.0
     ```
 
+### Publishing
+
+Publish a GitHub release with the files from `artifacts\release` attached, and [store.yml](.github/workflows/store.yml) submits its two `.msix` files to the Microsoft Store. Tag it with the version's first three numbers (`v1.1.0` for `1.1.0.0`). Pre-releases are never sent.
+
 ## License
 
 MIT, see [LICENSE](LICENSE). The Bluetooth protocol code is based on [sony-device-center](https://github.com/marconvcm/sony-device-center) and the shortcut picker is ported from [PowerToys](https://github.com/microsoft/PowerToys), both MIT; their notices are in [LICENSE-THIRD-PARTY](LICENSE-THIRD-PARTY).
